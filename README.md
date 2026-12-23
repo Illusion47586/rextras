@@ -83,3 +83,7 @@ read. They are never run or typed into a terminal.
 Rex 1.0.1 has no web pane, so `rex-preview` runs headless Chrome with a temporary profile
 and draws its video frames in the pane with the Kitty graphics protocol. It has none
 of your logins or extensions, and its storage is erased when the pane closes. It opens no network port.
+
+## License
+
+[MIT](LICENSE)
