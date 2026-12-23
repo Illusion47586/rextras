@@ -1,5 +1,7 @@
 # rextras
 
+![A terminal in Rex beside an artifact that asks which checkout to ship. The choice has reached the terminal, and the reply shows in the page.](docs/screenshot.png)
+
 HTML previews, interactive agent artifacts, and git worktrees for
 [Rex](https://www.superlogical.com/rex), the terminal. Unofficial, and not
 affiliated with Superlogical.
