@@ -1,0 +1,596 @@
+#!/usr/bin/env node
+// rex-preview: a small web pane for Rex.
+//
+// Runs headless Chrome (private temporary profile, controlled over a pipe, no
+// open port) and draws the page in a terminal pane with the Kitty graphics
+// protocol. Mouse and keyboard input are passed to the page.
+'use strict';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn, execFileSync, spawnSync } = require('child_process');
+const { pathToFileURL, fileURLToPath } = require('url');
+
+const HELP = `Usage: rex-preview [options] FILE.html | URL | PORT
+
+Shows a page in a Rex pane beside the current one. Running it again from the
+same pane updates the open preview instead of adding another. Local files
+reload when anything beside them changes.
+
+  --right, --below   where to put a new preview pane (default: right)
+  --ratio PCT        size of a new preview pane (default: 50)
+  --focus            focus the preview pane
+  --reload           reload this pane's preview
+  --browser          open the previewed page in the default browser
+  --close            close this pane's preview
+  -b, --block ID     the pane to open beside (default: $REX_BLOCK)
+  --here             draw in this terminal instead of opening a pane
+
+Talk to the page (local files and localhost only):
+  --wait [--timeout SECONDS]   print what the page sent with rex.send(type, data),
+                               one JSON object per line, waiting until there is something
+  --send TYPE [JSON | -]       call the page's rex.on(type, fn) handlers
+
+  --wait reports each event once. It prints {"type":"rex.closed"} if the preview
+  closes, and {"type":"rex.timeout"} when the time is up. --timeout 0 never waits.
+
+In the pane: click, scroll and type as usual.
+  Ctrl+R reload   Ctrl+O open in browser   Ctrl+B back   Ctrl+C close
+  Zoom with Cmd +/- (this pane's font size) or Ctrl+scroll.`;
+
+const DPR = 2;        // draw at Retina resolution
+const MAX_ZOOM = 2;   // stays sharp up to here, and is only enlarged beyond it
+const STATE = path.join(os.homedir(), '.local', 'state', 'rex-preview');
+const die = (m) => { console.error('rex-preview: ' + m); process.exit(1); };
+
+function parse(argv) {
+  const o = { split: 'right', ratio: '50', block: process.env.REX_BLOCK };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-h' || a === '--help') { console.log(HELP); process.exit(0); }
+    else if (a === '--right') o.split = 'right';
+    else if (a === '--below') o.split = 'below';
+    else if (a === '--focus') o.focus = true;
+    else if (a === '--close') o.close = true;
+    else if (a === '--reload') o.reload = true;
+    else if (a === '--browser') o.browser = true;
+    else if (a === '--here') o.here = true;
+    else if (a === '--ratio') o.ratio = argv[++i];
+    else if (a === '-b' || a === '--block') o.block = argv[++i];
+    else if (a === '--wait') o.wait = true;
+    else if (a === '--timeout') { o.timeout = Number(argv[++i]); if (!(o.timeout >= 0)) die('--timeout needs a number of seconds'); }
+    else if (a === '--send') { o.send = argv[++i]; if (!o.send) die('--send needs a type'); }
+    else if (a === '--state') o.state = argv[++i];
+    else if (a.startsWith('-') && !(o.send && a === '-')) die(`unknown option ${a}`);
+    else if (o.target) die('give one file or URL');
+    else o.target = a;
+  }
+  return o;
+}
+
+function toURL(t) {
+  if (/^\d{2,5}$/.test(t)) return `http://localhost:${t}/`;
+  if (/^(https?|file):\/\//i.test(t)) return t;
+  if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(t)) return 'http://' + t;
+  let p = path.resolve(t.replace(/^~(?=\/|$)/, os.homedir()));
+  if (!fs.existsSync(p)) die(`no such file: ${p}`);
+  if (fs.statSync(p).isDirectory()) {
+    p = path.join(p, 'index.html');
+    if (!fs.existsSync(p)) die(`no index.html in ${path.dirname(p)}`);
+  }
+  return pathToFileURL(p).href;
+}
+
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const readState = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+function writeState(f, s) {
+  fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(f + '.tmp', JSON.stringify(s), { mode: 0o600 });
+  fs.renameSync(f + '.tmp', f);
+}
+
+// ---- launcher ------------------------------------------------------------
+
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const eventsFile = (f) => f.replace(/\.json$/, '.events');   // one JSON object per line
+const cursorFile = (f) => f.replace(/\.json$/, '.cursor');   // how many of them were read
+const inbox = (f) => f.replace(/\.json$/, '.inbox');         // a file per update for the page
+const readText = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
+// Only whole lines: the last one may still be being written.
+const readEvents = (f) => readText(eventsFile(f)).split('\n').slice(0, -1);
+const readCursor = (f) => Number(readText(cursorFile(f))) || 0;
+
+function wait(o, file, running) {
+  const end = o.timeout === undefined ? Infinity : Date.now() + o.timeout * 1000;
+  for (;;) {
+    const open = running();
+    let all = readEvents(file);
+    const from = Math.min(readCursor(file), all.length);
+    if (all.length > from) {
+      sleep(150);   // take events sent together as one batch
+      all = readEvents(file);
+      fs.writeFileSync(cursorFile(file), String(all.length), { mode: 0o600 });
+      return console.log(all.slice(from).join('\n'));
+    }
+    if (!open) return console.log('{"type":"rex.closed"}');
+    if (Date.now() >= end) return console.log('{"type":"rex.timeout"}');
+    sleep(150);
+  }
+}
+
+function sendUpdate(o, file) {
+  let text = o.target === '-' ? fs.readFileSync(0, 'utf8') : o.target;
+  if (text === undefined) text = 'null';
+  try { JSON.parse(text); } catch { die('the data is not valid JSON. Quote strings, as in \'"text"\'.'); }
+  const f = path.join(inbox(file), `${String(Date.now()).padStart(15, '0')}-${process.pid}`);
+  fs.mkdirSync(inbox(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(f + '.tmp', JSON.stringify({ type: o.send, text }), { mode: 0o600 });
+  fs.renameSync(f + '.tmp', f + '.msg');
+  for (const end = Date.now() + 5000; Date.now() < end; sleep(50)) {
+    const answer = readText(f + '.done');
+    if (!answer) continue;
+    fs.unlinkSync(f + '.done');
+    if (answer !== 'ok') die(answer);
+    return console.log(`Sent ${o.send}.`);
+  }
+  try { fs.unlinkSync(f + '.msg'); } catch {}
+  die('the page did not answer');
+}
+
+function launch(o) {
+  if (!o.block) die('not in a Rex pane. Pass --block, or --here to draw in this terminal.');
+  let file = path.join(STATE, o.block.replace(/[^\w-]/g, '_') + '.json');
+  // Run from a preview pane itself: use that preview.
+  for (const f of fs.existsSync(STATE) ? fs.readdirSync(STATE) : []) {
+    const s = f.endsWith('.json') && readState(path.join(STATE, f));
+    if (s && s.pane === o.block) file = path.join(STATE, f);
+  }
+  const cur = readState(file);
+  // The pane must still exist, so that a reused pid is not taken for a preview.
+  const running = cur && cur.pid && alive(cur.pid) && cur.pane
+    && spawnSync('rex', ['block', 'inspect', cur.pane], { stdio: 'ignore' }).status === 0;
+
+  if (o.wait) {
+    if (!running && readEvents(file).length <= readCursor(file)) die('no preview is open');
+    // Checking the pid is enough here, and cheap enough to repeat.
+    return wait(o, file, () => !!running && alive(cur.pid) && !!readState(file));
+  }
+  if (o.send) { if (!running) die('no preview is open'); return sendUpdate(o, file); }
+  if (o.reload || o.browser) {
+    if (!running) die('no preview is open');
+    if (o.browser) { execFileSync('open', [cur.url]); return console.log(`Opened in the browser: ${cur.url}`); }
+    writeState(file, { ...cur, n: (cur.n || 0) + 1 });
+    return report(file, (cur.n || 0) + 1, cur.pane, 'reloaded', cur.url);
+  }
+  if (o.close) {
+    if (running) {
+      writeState(file, { ...cur, close: true });
+      for (const end = Date.now() + 5000; alive(cur.pid) && Date.now() < end;) sleep(50);
+    }
+    console.log(running ? 'Preview closed.' : 'No preview is open.');
+    return;
+  }
+  if (!o.target) die('give a file, URL or port. See --help.');
+  const url = toURL(o.target);
+
+  if (running) {
+    writeState(file, { ...cur, url, n: (cur.n || 0) + 1 });
+    if (o.focus) spawnSync('rex', ['focus', cur.pane], { stdio: 'ignore' });
+    return report(file, (cur.n || 0) + 1, cur.pane, 'updated', url);
+  }
+  for (const f of [eventsFile(file), cursorFile(file), inbox(file)]) fs.rmSync(f, { recursive: true, force: true });
+  writeState(file, { url, n: 0 });
+  const r = spawnSync('rex', ['run', '-b', o.block, `--split=${o.split}`, '--ratio', o.ratio,
+    `--focus=${!!o.focus}`, '--json', '--label', 'preview', '--',
+    process.execPath, __filename, '--here', '--state', file, url], { encoding: 'utf8' });
+  if (r.error || r.status !== 0) die(`could not open a pane: ${(r.stderr || r.error || '').toString().trim()}`);
+  report(file, 0, JSON.parse(r.stdout).block_ids[0], 'opened', url);
+}
+
+// Wait for the page to load, so that whoever ran this learns of any problem.
+function report(file, n, pane, verb, url) {
+  for (const end = Date.now() + 15000; Date.now() < end; sleep(100)) {
+    const s = readState(file);
+    if (!s || (s.pid && !alive(s.pid))) {   // the viewer removes its state file when it exits
+      const c = spawnSync('rex', ['capture', '-b', pane], { encoding: 'utf8' });
+      spawnSync('rex', ['block', 'close', pane], { stdio: 'ignore' });
+      die('the preview stopped: ' + ((c.stdout || '').trim().split('\n').pop() || 'no details'));
+    }
+    if (s.done >= n) {
+      console.log(`Preview ${verb}: ${s.title ? `"${s.title}" ` : ''}${url}`);
+      if (s.error) die(s.error);
+      return;
+    }
+  }
+  console.log(`Preview ${verb}, but the page is still loading: ${url}`);
+}
+
+// ---- viewer --------------------------------------------------------------
+
+const CHROMES = [
+  process.env.REX_PREVIEW_CHROME,
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+].filter(Boolean);
+
+async function view(o) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) die('--here needs a terminal');
+  const chrome = CHROMES.find((c) => fs.existsSync(c));
+  if (!chrome) die('Google Chrome not found. Set REX_PREVIEW_CHROME to a Chromium browser.');
+  let url = toURL(o.target);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-preview-'));
+  const out = (s) => fs.writeSync(1, s);
+  let br, watcher, closing = false;
+
+  function quit(msg) {
+    if (closing) return;
+    closing = true;
+    try { out('\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?1003l\x1b[?1006l\x1b[?1016l\x1b[?2004l\x1b[?25h\x1b[?1049l'); } catch {}
+    try { process.stdin.setRawMode(false); } catch {}
+    if (o.state) { try { fs.unlinkSync(o.state); } catch {} }
+    if (watcher) watcher.close();
+    const done = () => {
+      try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      if (msg) console.error('rex-preview: ' + msg);
+      process.exit(msg ? 1 : 0);
+    };
+    if (!br || br.exitCode !== null || br.signalCode) return done();
+    br.once('exit', done);
+    br.kill('SIGTERM');
+    setTimeout(() => { br.kill('SIGKILL'); setTimeout(done, 300); }, 2000);
+  }
+  for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(s, () => quit());
+  process.on('uncaughtException', (e) => quit(e.stack || String(e)));
+  process.on('unhandledRejection', (e) => quit((e && e.message) || String(e)));
+
+  br = spawn(chrome, ['--headless=new', '--remote-debugging-pipe', `--user-data-dir=${tmp}/profile`,
+    '--no-first-run', `--force-device-scale-factor=${DPR * MAX_ZOOM}`, '--no-default-browser-check', '--hide-scrollbars', '--mute-audio',
+    '--disable-extensions', '--disable-sync', '--disable-background-networking',
+    '--use-mock-keychain', 'about:blank'], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  br.on('error', (e) => quit(e.message));
+  br.on('exit', () => quit('Chrome exited'));
+  br.stdio[3].on('error', () => {});
+
+  // Chrome DevTools Protocol over a pipe: JSON messages separated by NUL.
+  let id = 0, session;
+  const waiting = new Map(), handlers = {};
+  const chunks = [];
+  br.stdio[4].on('data', (d) => {
+    let at;
+    while ((at = d.indexOf(0)) >= 0) {
+      chunks.push(d.subarray(0, at));
+      const m = JSON.parse(Buffer.concat(chunks).toString());
+      chunks.length = 0;
+      d = d.subarray(at + 1);
+      if (m.id) {
+        const w = waiting.get(m.id);
+        waiting.delete(m.id);
+        if (w) m.error ? w[1](new Error(m.error.message)) : w[0](m.result);
+      } else if (handlers[m.method]) handlers[m.method](m.params);
+    }
+    if (d.length) chunks.push(d);
+  });
+  const raw = (method, params = {}, sessionId = session) => new Promise((ok, no) => {
+    waiting.set(++id, [ok, no]);
+    br.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
+  });
+  const send = (m, p) => raw(m, p).catch(() => null);
+
+  // Terminal geometry. The last row is the status line. The page zooms with the
+  // pane's font size (Cmd +/-), and with Ctrl+scroll on top of that.
+  let g, pixelMouse = false, wheelZoom = 1, baseHeight = 0;
+  const cell = {};
+  function measure() {
+    const cols = process.stdout.columns, rows = Math.max(1, process.stdout.rows - 1);
+    const cw = cell.w || 16, ch = cell.h || 32;
+    const zoom = Math.min(5, Math.max(0.25, (baseHeight ? ch / baseHeight : 1) * wheelZoom));
+    const pw = cols * cw, ph = rows * ch, scale = DPR * zoom;
+    return { cols, rows, cw, ch, pw, ph, zoom, scale, w: Math.max(1, Math.round(pw / scale)), h: Math.max(1, Math.round(ph / scale)) };
+  }
+  // A new pane has a placeholder size until the app has laid it out.
+  async function firstSize() {
+    for (let i = 0; i < 30 && process.env.REX_BLOCK; i++) {
+      const r = spawnSync('rex', ['block', 'call', '-b', process.env.REX_BLOCK, 'size'], { encoding: 'utf8', timeout: 2000 });
+      if (r.error || r.status !== 0) break;
+      const z = JSON.parse(r.stdout);
+      if (z.desired && z.desired.length && z.cell_height_px) {
+        cell.w = z.cell_width_px; cell.h = z.cell_height_px;
+        if (z.columns === process.stdout.columns && z.rows === process.stdout.rows) break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!cell.h) { out('\x1b[16t'); await new Promise((r) => setTimeout(r, 300)); }
+    baseHeight = cell.h || 0;
+  }
+  let sizeTimer;
+  function sizeChanged() { clearTimeout(sizeTimer); sizeTimer = setTimeout(resize, 60); }
+  function setCell(h, w) {
+    if (!(h > 0 && w > 0) || !baseHeight || (h === cell.h && w === cell.w)) { if (!baseHeight) { cell.h = h; cell.w = w; } return; }
+    cell.h = h; cell.w = w; sizeChanged();
+  }
+
+  let note = 'loading…', title = '', error = '', n = 0;
+  function status() {
+    if (closing || !g) return;
+    const shown = url.startsWith('file:') ? fileURLToPath(url.split(/[?#]/)[0]).replace(os.homedir(), '~') : url;
+    const clean = (s) => s.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
+    const s = clean(` ${Math.round(g.zoom * 100) === 100 ? '' : Math.round(g.zoom * 100) + '%  '}${unread ? `${unread} waiting for agent  ` : ''}${note ? note + '  ' : ''}${title ? title + ' · ' : ''}${shown}   ^R reload  ^O browser  ^C close`);
+    out(`\x1b[${g.rows + 1};1H\x1b[0;7m${[...s].slice(0, g.cols - 1).join('')}\x1b[K\x1b[0m`);
+  }
+
+  // Chrome sends a frame only when the page changes, and the next one only after
+  // we acknowledge this one, so an idle page costs nothing.
+  let frame = 0;
+  function draw(data) {
+    if (closing || !g) return;
+    const n = ++frame;
+    const f = path.join(tmp, `frame-${n % 16}.png`);
+    fs.writeFileSync(f, Buffer.from(data, 'base64'));
+    // Alternate two images so the old frame stays until the new one is up.
+    const im = 1 + (n % 2), old = 1 + ((n + 1) % 2);
+    out(`\x1b7\x1b[1;1H\x1b_Ga=T,t=f,f=100,i=${im},p=1,c=${g.cols},r=${g.rows},z=${n},C=1,q=2;`
+      + Buffer.from(f).toString('base64') + `\x1b\\\x1b_Ga=d,d=I,i=${old},q=2\x1b\\\x1b8`);
+  }
+
+  let resizing = false, resizeAgain = false;
+  async function resize() {
+    if (resizing) { resizeAgain = true; return; }
+    resizing = true;
+    do {
+      resizeAgain = false;
+      g = measure();
+      await send('Page.stopScreencast');
+      await send('Emulation.setDeviceMetricsOverride', { width: g.w, height: g.h, deviceScaleFactor: g.scale, mobile: false });
+      out('\x1b_Ga=d,d=A,q=2\x1b\\\x1b[2J');
+      await send('Page.startScreencast', { format: 'png', maxWidth: g.pw, maxHeight: g.ph });
+      status();
+    } while (resizeAgain && !closing);
+    resizing = false;
+  }
+
+  function watch() {
+    if (watcher) { watcher.close(); watcher = null; }
+    if (!url.startsWith('file:')) return;
+    const file = fileURLToPath(url.split(/[?#]/)[0]);
+    const dir = path.dirname(file);
+    const broad = dir === '/' || dir === os.homedir() || dir === '/tmp' || dir === os.tmpdir();
+    let t;
+    try {
+      watcher = fs.watch(dir, { recursive: !broad }, (_, name) => {
+        if (name && name !== path.basename(file)
+          && (/(^|\/)(\.git|node_modules)(\/|$)/.test(name)
+            || !/\.(html?|css|m?js|json|svg|png|jpe?g|gif|webp|avif|woff2?)$/i.test(name))) return;
+        clearTimeout(t);
+        t = setTimeout(() => fs.existsSync(file) && reload(), 150);
+      });
+      watcher.on('error', () => {});
+    } catch {}
+  }
+
+  function finished() {
+    const s = o.state && !closing && readState(o.state);
+    if (s) writeState(o.state, { ...s, url, title, error, done: n });
+  }
+  const reload = () => { error = ''; note = 'loading…'; status(); return send('Page.reload', { ignoreCache: true }); };
+  async function go(u) {
+    url = u; title = ''; error = ''; note = 'loading…';
+    status(); watch();
+    const r = await send('Page.navigate', { url });
+    if (r && r.errorText) { error = note = 'could not load: ' + r.errorText; status(); finished(); }
+  }
+
+  const { targetInfos } = await raw('Target.getTargets', {}, undefined);
+  const page = targetInfos.find((t) => t.type === 'page');
+  session = (await raw('Target.attachToTarget', { targetId: page.targetId, flatten: true }, undefined)).sessionId;
+
+  handlers['Page.screencastFrame'] = (p) => {
+    draw(p.data);
+    setTimeout(() => send('Page.screencastFrameAck', { sessionId: p.sessionId }), 25);
+  };
+  handlers['Page.loadEventFired'] = async () => {
+    const r = await send('Runtime.evaluate', { expression: 'document.title', returnByValue: true });
+    title = String((r && r.result && r.result.value) || '');
+    if (note === 'loading…') note = '';
+    status();
+    setTimeout(finished, 300);   // leave time for errors from scripts
+  };
+  handlers['Page.frameNavigated'] = ({ frame: f }) => {
+    if (f.parentId || !/^(https?|file):/.test(f.url) || f.url === url) return;
+    url = f.url; watch(); status();
+  };
+  handlers['Page.navigatedWithinDocument'] = ({ url: u }) => { if (/^(https?|file):/.test(u)) { url = u; status(); } };
+  handlers['Page.javascriptDialogOpening'] = (p) => {
+    note = `${p.type}: ${p.message}`; status();
+    send('Page.handleJavaScriptDialog', { accept: p.type === 'alert' || p.type === 'beforeunload' });
+  };
+  handlers['Runtime.exceptionThrown'] = ({ exceptionDetails: e }) => {
+    note = 'JS error: ' + ((e.exception && e.exception.description) || e.text).split('\n')[0];
+    if (e.lineNumber >= 0 && e.url) note += ` (${e.url.split('/').pop()}:${e.lineNumber + 1})`;
+    error = error || note; status();
+  };
+
+  // ---- messages between the page and the agent
+  // Only the top page of a local file or localhost may use them. What the page
+  // sends is only ever data for the agent to read.
+  const trusted = () => /^file:|^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(url);
+  let mainFrame, context, unread = 0, sent = 0;
+  handlers['Runtime.executionContextCreated'] = ({ context: c }) => {
+    if (c.auxData && c.auxData.isDefault && c.auxData.frameId === mainFrame) context = c.id;
+  };
+  handlers['Runtime.bindingCalled'] = (p) => {
+    if (!o.state || p.name !== '__rexSend' || p.executionContextId !== context || !trusted()) return;
+    let e;
+    try { e = JSON.parse(p.payload); } catch { return; }
+    if (typeof e.type !== 'string' || e.type.startsWith('rex.')) return;
+    if (p.payload.length > 262144 || unread >= 500) {
+      note = unread >= 500 ? 'event dropped: too many are waiting' : 'event dropped: over 256 KB'; status(); return;
+    }
+    sent++; unread++;
+    fs.appendFileSync(eventsFile(o.state), JSON.stringify({ type: e.type, data: e.data, page: url, time: new Date().toISOString() }) + '\n', { mode: 0o600 });
+    status();
+  };
+  const PAGE_API = `(() => {
+    if (window !== window.top) return;
+    const out = window.__rexSend, on = new Map();
+    delete window.__rexSend;
+    const rex = {
+      send(type, data = null) {
+        if (typeof type !== 'string' || !type || type.startsWith('rex.')) throw new TypeError('rex.send needs a type that does not start with "rex."');
+        out(JSON.stringify({ type, data }));
+      },
+      on(type, fn) {
+        if (!on.has(type)) on.set(type, new Set());
+        on.get(type).add(fn);
+        return () => on.get(type).delete(fn);
+      },
+    };
+    Object.defineProperty(window, 'rex', { value: Object.freeze(rex) });
+    Object.defineProperty(window, '__rexReceive', { value: async (type, text) => {
+      const fns = [...(on.get(type) || [])];
+      if (!fns.length) return 'the page has no rex.on(' + JSON.stringify(type) + ') handler';
+      for (const fn of fns) await fn(JSON.parse(text));
+      return 'ok';
+    } });
+  })()`;
+  async function deliver() {
+    let names = [];
+    try { names = fs.readdirSync(inbox(o.state)).filter((f) => f.endsWith('.msg')).sort(); } catch {}
+    for (const name of names) {
+      const f = path.join(inbox(o.state), name);
+      const m = readState(f);
+      try { fs.unlinkSync(f); } catch {}
+      if (!m) continue;
+      let answer = 'this page cannot receive updates: only local files and localhost can';
+      if (trusted()) {
+        const r = await Promise.race([
+          send('Runtime.evaluate', { awaitPromise: true, returnByValue: true, contextId: context,
+            expression: `__rexReceive(${JSON.stringify(m.type)}, ${JSON.stringify(m.text)})` }),
+          new Promise((r) => setTimeout(r, 4000))]);
+        const e = r && r.exceptionDetails;
+        answer = e ? 'the page handler failed: ' + ((e.exception && e.exception.description) || e.text).split('\n')[0]
+          : (r && r.result && r.result.value) || 'the page did not answer';
+      }
+      try { fs.writeFileSync(f.replace(/\.msg$/, '.done'), answer, { mode: 0o600 }); } catch {}
+    }
+  }
+
+  // A link that opens a new tab opens here instead.
+  handlers['Page.windowOpen'] = (p) => { if (/^(https?|file):/.test(p.url)) go(p.url); };
+
+  // ---- input
+  process.stdin.setRawMode(true);
+  out('\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?1016h\x1b[?2004h\x1b[?1016$p');
+
+  const KEYS = { A: ['ArrowUp', 38], B: ['ArrowDown', 40], C: ['ArrowRight', 39], D: ['ArrowLeft', 37],
+    H: ['Home', 36], F: ['End', 35], Z: ['Tab', 9, 8], '3~': ['Delete', 46], '5~': ['PageUp', 33], '6~': ['PageDown', 34],
+    '1~': ['Home', 36], '4~': ['End', 35] };
+  function key(name, code, modifiers = 0, text) {
+    const k = { key: name, code: name === ' ' ? 'Space' : name, windowsVirtualKeyCode: code, modifiers };
+    send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', text, ...k });
+    send('Input.dispatchKeyEvent', { type: 'keyUp', ...k });
+  }
+  let clicks = 0, last = { t: 0, x: 0, y: 0 };
+  function mouse(b, x, y, up) {
+    if (!g) return;
+    const px = (pixelMouse ? x : (x - 0.5) * g.cw) / g.scale;
+    const py = (pixelMouse ? y : (y - 0.5) * g.ch) / g.scale;
+    if (py > g.h) return;
+    const modifiers = (b & 8 ? 1 : 0) | (b & 16 ? 2 : 0) | (b & 4 ? 8 : 0);
+    const at = { x: px, y: py, modifiers };
+    if (b & 64 && b & 16) {   // Ctrl+scroll
+      if ((b & 3) < 2) { wheelZoom = Math.min(4, Math.max(0.25, wheelZoom * ((b & 3) ? 1 / 1.05 : 1.05))); if (Math.abs(wheelZoom - 1) < 0.025) wheelZoom = 1; sizeChanged(); }
+      return;
+    }
+    if (b & 64) {
+      const n = 60 / g.zoom, d = [[0, -n], [0, n], [-n, 0], [n, 0]][b & 3];
+      return send('Input.dispatchMouseEvent', { type: 'mouseWheel', deltaX: d[0], deltaY: d[1], ...at });
+    }
+    const button = ['left', 'middle', 'right', 'none'][b & 3];
+    if (b & 32) return send('Input.dispatchMouseEvent', { type: 'mouseMoved', button, buttons: [1, 4, 2, 0][b & 3], ...at });
+    if (!up) {
+      const now = Date.now();
+      clicks = now - last.t < 400 && Math.hypot(px - last.x, py - last.y) < 6 ? clicks + 1 : 1;
+      last = { t: now, x: px, y: py };
+    }
+    send('Input.dispatchMouseEvent', { type: up ? 'mouseReleased' : 'mousePressed', button, clickCount: clicks || 1, ...at });
+  }
+
+  async function back() {
+    const h = await send('Page.getNavigationHistory');
+    if (h && h.currentIndex > 1) send('Page.navigateToHistoryEntry', { entryId: h.entries[h.currentIndex - 1].id });
+  }
+
+  let buf = '', escTimer;
+  const dec = new TextDecoder();
+  function input() {
+    while (buf) {
+      let m;
+      if ((m = /^\x1b\[<(\d+);(-?\d+);(-?\d+)([Mm])/.exec(buf))) mouse(+m[1], +m[2], +m[3], m[4] === 'm');
+      else if ((m = /^\x1b\[\?1016;(\d)\$y/.exec(buf))) pixelMouse = m[1] === '1' || m[1] === '3';
+      else if ((m = /^\x1b\[6;(\d+);(\d+)t/.exec(buf))) setCell(+m[1], +m[2]);
+      else if ((m = /^\x1b\[48;(\d+);(\d+);(\d+);(\d+)t/.exec(buf))) sizeChanged();
+      else if ((m = /^\x1b\[200~([\s\S]*?)\x1b\[201~/.exec(buf))) send('Input.insertText', { text: m[1].replace(/\r\n?/g, '\n') });
+      else if (buf.startsWith('\x1b[200~')) return;
+      else if ((m = /^\x1b(?:\[|O)(?:\d+;(\d+))?([ABCDHFZ]|[13456]~)/.exec(buf))) {
+        const k = KEYS[m[2]], mod = m[1] ? +m[1] - 1 : 0;
+        key(k[0], k[1], (k[2] || 0) | (mod & 1 ? 8 : 0) | (mod & 2 ? 1 : 0) | (mod & 4 ? 2 : 0));
+      } else if ((m = /^\x1b\[[0-9;?<>=$ ]*[@-~]/.exec(buf))) { /* some other report */ }
+      else if (/^\x1b(\[[0-9;?<>=$ ]*|O)?$/.test(buf)) {
+        // Either the Escape key or the first part of a sequence.
+        clearTimeout(escTimer);
+        escTimer = setTimeout(() => { if (buf[0] === '\x1b') { if (buf === '\x1b') key('Escape', 27); buf = ''; } }, 50);
+        return;
+      } else {
+        const c = [...buf][0];
+        m = [c];
+        if (c === '\x03') return quit();
+        if (c === '\x12') reload();
+        else if (c === '\x0f') spawn('open', [url], { stdio: 'ignore' }).on('error', () => {});
+        else if (c === '\x02') back();
+        else if (c === '\r') key('Enter', 13, 0, '\r');
+        else if (c === '\t') key('Tab', 9);
+        else if (c === '\x7f' || c === '\b') key('Backspace', 8);
+        else if (c >= ' ') key(c, c.toUpperCase().charCodeAt(0), 0, c);
+      }
+      buf = buf.slice(m[0].length);
+    }
+  }
+  process.stdin.on('data', (d) => { clearTimeout(escTimer); buf += dec.decode(d, { stream: true }); input(); });
+  process.stdin.on('end', () => quit());
+
+  // ---- the launcher talks to us through the state file
+  if (o.state) {
+    n = (readState(o.state) || {}).n || 0;
+    writeState(o.state, { url, n, pid: process.pid, pane: process.env.REX_BLOCK });
+    let delivering = false;
+    setInterval(() => {
+      if (!delivering) { delivering = true; deliver().finally(() => { delivering = false; }); }
+      const left = Math.max(0, sent - readCursor(o.state));
+      if (left !== unread) { unread = left; status(); }
+      const s = readState(o.state);
+      if (!s) return;
+      if (s.close) return quit();
+      if (s.n !== n) { n = s.n; s.url === url ? reload() : go(s.url); }
+    }, 100);
+  }
+
+  await raw('Page.enable');
+  mainFrame = (await raw('Page.getFrameTree')).frameTree.frame.id;
+  if (o.state) {
+    await raw('Runtime.addBinding', { name: '__rexSend' });
+    await raw('Page.addScriptToEvaluateOnNewDocument', { source: PAGE_API });
+  }
+  await raw('Runtime.enable');
+  await firstSize();
+  await resize();
+  process.stdout.on('resize', () => { out('\x1b[16t'); sizeChanged(); });
+  // A font change does not always change the number of columns or rows, so ask.
+  setInterval(() => out('\x1b[16t'), 500);
+  await go(url);
+}
+
+const o = parse(process.argv.slice(2));
+if (o.here) { if (!o.target) die('give a file, URL or port'); view(o); } else launch(o);

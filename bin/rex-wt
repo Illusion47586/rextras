@@ -1,0 +1,330 @@
+#!/bin/bash
+# rex-wt: git worktrees for Rex, with cleanup. It never touches a worktree
+# outside its own folder, so T3 Code's worktrees are left alone.
+set -u
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+export GIT_OPTIONAL_LOCKS=0   # looking at a worktree must not make it look recently used
+ROOT="${REX_WORKTREES:-$HOME/.rex/worktrees}"
+STATE_DIR="${REX_WORKTREE_STATE:-$HOME/.local/state/rex-wt}"
+IDLE_DAYS="${REX_WORKTREE_DAYS:-$(cat "$STATE_DIR/idle-days" 2>/dev/null || echo 7)}"
+REPOS="$STATE_DIR/repos"      # every repo we made a worktree in, one path per line
+LOG="$STATE_DIR/clean.log"    # what the daily cleanup removed
+LABEL=rextras.worktree-clean
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+
+usage() { cat <<'E'
+Usage: rex-wt COMMAND
+
+  new BRANCH [--base REF] [--no-setup]
+                            create a worktree (and the branch, if it is new), set it
+                            up, and print its path
+  setup [COMMAND]           show or save this repo's setup command, such as "bun install"
+  setup --suggest | --unset suggest a command from the lockfiles, or forget the saved one
+  run-setup                 run the setup command in the current worktree
+  list [--all]              show worktrees for this repo, or for every repo
+  rm PATH...                remove worktrees, keeping unmerged branches
+  clean [--dry-run]         remove finished worktrees and merged branches in every repo
+  schedule on | off         run "clean" every day at noon, or stop doing so
+  idle-days [N]             show or set how long a worktree may sit idle (7 days at first)
+  schedule                  show whether it is on, and what it removed lately
+
+Setup: "new" first copies the git-ignored files that match .worktreeinclude (same
+patterns as .gitignore) from the main checkout, then runs the setup command in the
+worktree. REX_MAIN_REPO holds the path of the main checkout. The command is saved in the
+repo's own git config, so it is never committed and never comes from a clone.
+
+"clean" removes a worktree when its work is merged (the branch goes too), or
+when it has been idle for too long (the branch is kept). It always keeps a
+worktree that has uncommitted or untracked files, or that a running program is
+using. It also deletes branches left from earlier worktrees once they are merged,
+but only branches that rex-wt created. Files ignored by git, such as node_modules, are deleted with a worktree.
+
+Set REX_WORKTREES to change the folder.
+E
+}
+die() { echo "rex-wt: $*" >&2; exit 1; }
+
+# The main checkout of the repo that holds the current directory.
+main_repo() {
+  local d; d=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "not in a git repository"
+  [ "$(basename "$d")" = .git ] && dirname "$d" || echo "$d"
+}
+
+default_ref() { # repo
+  git -C "$1" symbolic-ref -q --short refs/remotes/origin/HEAD && return
+  local b; for b in main master; do
+    git -C "$1" show-ref -q --verify "refs/heads/$b" && { echo "$b"; return; }
+  done
+  return 1
+}
+
+cmd_new() {
+  local branch="" base="" repo dir setup=1
+  while [ $# -gt 0 ]; do case "$1" in
+    --base) base="${2:?--base needs a ref}"; shift 2;;
+    --no-setup) setup=""; shift;;
+    -*) die "unknown option $1";;
+    *) [ -z "$branch" ] || die "give one branch name"; branch="$1"; shift;;
+  esac; done
+  [ -n "$branch" ] || die "give a branch name"
+  git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "not a valid branch name: $branch"
+  repo=$(main_repo) || exit 1
+  # The checksum keeps two repos with the same name apart, and a/b from a-b.
+  dir="$ROOT/$(basename "$repo")-$(printf %s "$repo" | cksum | cut -c1-6)/$(printf %s "$branch" | tr '/' '+')"
+  [ ! -e "$dir" ] || die "already exists: $dir"
+  mkdir -p "$(dirname "$dir")"
+  if git -C "$repo" show-ref -q --verify "refs/heads/$branch"; then
+    [ -z "$base" ] || die "branch $branch already exists, so --base does not apply"
+    git -C "$repo" worktree add -q "$dir" "$branch" >&2 || exit 1
+  else
+    if [ -z "$base" ]; then
+      base=$(default_ref "$repo") || base=HEAD
+      case "$base" in origin/*)
+        GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch -q origin "${base#origin/}" 2>/dev/null \
+          || echo "rex-wt: could not fetch, using the local copy of $base" >&2;;
+      esac
+    fi
+    git -C "$repo" worktree add -q --no-track -b "$branch" "$dir" "$base" >&2 || exit 1
+    # Remember the start, to tell "merged" from "nothing committed yet".
+    git -C "$repo" config "branch.$branch.rexbase" "$(git -C "$dir" rev-parse HEAD)"
+  fi
+  mkdir -p "$STATE_DIR"
+  grep -qxF -- "$repo" "$REPOS" 2>/dev/null || printf '%s\n' "$repo" >> "$REPOS"
+  copy_ignored "$repo" "$dir"
+  echo "$dir"
+  [ -z "$setup" ] || (cd "$dir" && cmd_run_setup) >&2 \
+    || die "the worktree is ready, but its setup command failed. Run it again there with: rex-wt run-setup"
+}
+
+# Copy what .worktreeinclude lists. Only files git ignores: others would show up as changes.
+copy_ignored() { # repo dir
+  local f n=0
+  [ -f "$1/.worktreeinclude" ] || return 0
+  while IFS= read -r -d '' f; do
+    [ ! -e "$2/$f" ] || continue
+    mkdir -p "$2/$(dirname "$f")"
+    # -c clones on APFS, so large files take no time or space.
+    cp -cpP "$1/$f" "$2/$f" 2>/dev/null || cp -pP "$1/$f" "$2/$f" && n=$((n + 1))
+  done < <(cd "$1" && git ls-files -z --others --ignored --exclude-from=.worktreeinclude \
+    | git check-ignore -z --stdin)
+  [ "$n" -eq 0 ] || echo "rex-wt: copied $n ignored file(s) listed in .worktreeinclude" >&2
+}
+
+suggest() { # repo
+  local d c out=""
+  for d in "" $(cd "$1" && git ls-files '*/package-lock.json' '*/bun.lock' '*/pnpm-lock.yaml' '*/yarn.lock' \
+      | awk -F/ 'NF <= 3' | sed 's|/[^/]*$||' | sort -u); do
+    c=""
+    if [ -f "$1/$d/bun.lock" ] || [ -f "$1/$d/bun.lockb" ]; then c="bun install"
+    elif [ -f "$1/$d/pnpm-lock.yaml" ]; then c="pnpm install"
+    elif [ -f "$1/$d/yarn.lock" ]; then c="yarn install"
+    elif [ -f "$1/$d/package-lock.json" ]; then c="npm ci"
+    elif [ -f "$1/$d/uv.lock" ]; then c="uv sync"; fi
+    [ -n "$c" ] || continue
+    [ -z "$d" ] || c="(cd $(printf %q "$d") && $c)"
+    out="${out:+$out && }$c"
+  done
+  [ -z "$out" ] || echo "$out"
+}
+
+cmd_setup() {
+  local repo; repo=$(main_repo) || exit 1
+  case "${1:-}" in
+    "") git -C "$repo" config --local rex.setup || { echo "rex-wt: no setup command. Save one with: rex-wt setup 'COMMAND'" >&2; return 1; };;
+    --suggest) suggest "$repo";;
+    --unset) git -C "$repo" config --local --unset rex.setup; echo "setup command removed";;
+    -*) die "unknown option $1";;
+    *) [ $# -eq 1 ] || die "quote the command, so that it is one argument"
+      git -C "$repo" config --local rex.setup "$1" && echo "saved: $1";;
+  esac
+}
+
+cmd_run_setup() {
+  local repo cmd top
+  repo=$(main_repo) || exit 1
+  # --local: only what was set in this repo, on this machine.
+  cmd=$(git -C "$repo" config --local rex.setup) || return 0
+  [ -n "$cmd" ] || return 0
+  top=$(git rev-parse --show-toplevel) || exit 1
+  [ "$top" != "$(cd "$repo" && pwd -P)" ] || die "this is the main checkout, not a worktree"
+  echo "rex-wt: setting up: $cmd"
+  # An interactive shell, so that tools set up in .zshrc are found.
+  (cd "$top" && REX_MAIN_REPO="$repo" "${SHELL:-/bin/zsh}" -ic "$cmd" </dev/null)
+}
+
+# Working directories of all running programs, read once.
+CWDS=""
+in_use() {
+  [ -n "$CWDS" ] || CWDS=$(lsof -a -u "$(id -u)" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)
+  # No answer from lsof means we can't tell, so assume it is in use.
+  [ -n "$CWDS" ] || return 0
+  printf '%s\n' "$CWDS" | P="$1" awk '$0 == ENVIRON["P"] || index($0, ENVIRON["P"] "/") == 1 { f=1 } END { exit !f }'
+}
+
+merged() { # repo branch
+  local head def base n
+  head=$(git -C "$1" rev-parse -q --verify "refs/heads/$2") || return 1
+  def=$(default_ref "$1") || return 1
+  [ "${def#origin/}" != "$2" ] || return 1
+  base=$(git -C "$1" config "branch.$2.rexbase") || base=""
+  [ "$head" != "$base" ] || return 1
+  if [ -n "$base" ] && git -C "$1" merge-base --is-ancestor "$head" "$def" 2>/dev/null; then return 0; fi
+  # Squash and rebase merges: ask GitHub whether a PR with exactly this commit was merged.
+  command -v gh >/dev/null || return 1
+  n=$(cd "$1" && GH_PROMPT_DISABLED=1 gh pr list --state merged --head "$2" --json headRefOid \
+      --jq "[.[] | select(.headRefOid == \"$head\")] | length" 2>/dev/null) || return 1
+  [ "${n:-0}" -gt 0 ] 2>/dev/null
+}
+
+idle_days() { # dir
+  local log t a
+  log="$(git -C "$1" rev-parse --absolute-git-dir)/logs/HEAD"
+  t=$(stat -f %m "$1"); a=$(stat -f %m "$log" 2>/dev/null || echo 0)
+  [ "$a" -gt "$t" ] && t=$a
+  echo $(( ($(date +%s) - t) / 86400 ))
+}
+
+# Sets STATE and BRANCH for a worktree.
+inspect() { # repo dir
+  local st d
+  BRANCH=$(git -C "$2" symbolic-ref -q --short HEAD) || BRANCH=""
+  if ! st=$(git -C "$2" status --porcelain 2>/dev/null); then STATE=unreadable
+  elif [ -n "$st" ]; then STATE=changes
+  elif in_use "$2"; then STATE=open
+  elif [ -z "$BRANCH" ]; then STATE=detached
+  elif merged "$1" "$BRANCH"; then STATE=merged
+  else d=$(idle_days "$2"); if [ "$d" -ge "$IDLE_DAYS" ]; then STATE=idle; else STATE=active; fi
+  fi
+}
+
+# Every worktree in our folder, as "repo<TAB>path".
+ours() {
+  local d repo
+  for d in "$ROOT"/*/*/; do
+    d="${d%/}"; [ -f "$d/.git" ] || continue
+    d=$(cd "$d" && pwd -P) || continue
+    repo=$(cd "$d" && main_repo 2>/dev/null) || continue
+    printf '%s\t%s\n' "$repo" "$d"
+  done
+}
+
+cmd_list() { # prints: state, branch, repo name, path
+  local only="" repo dir
+  [ "${1:-}" = --all ] || only=$(main_repo) || exit 1
+  ours | while IFS=$'\t' read -r repo dir; do
+    [ -z "$only" ] || [ "$only" = "$repo" ] || continue
+    inspect "$repo" "$dir"
+    printf '%s\t%s\t%s\t%s\n' "$STATE" "${BRANCH:-(detached)}" "$(basename "$repo")" "$dir"
+  done
+}
+
+remove() { # repo dir: relies on STATE and BRANCH from inspect
+  # Without --force git refuses if anything uncommitted has appeared since.
+  git -C "$1" worktree remove "$2" >&2 || return 1
+  if [ "$STATE" = merged ] && git -C "$1" branch -q -D "$BRANCH" >&2; then
+    echo "removed $2 and merged branch $BRANCH"
+  else
+    echo "removed $2${BRANCH:+ (kept branch $BRANCH)}"
+  fi
+  rmdir "$(dirname "$2")" 2>/dev/null
+  return 0
+}
+
+cmd_rm() {
+  [ $# -gt 0 ] || die "give the path of a worktree"
+  local p dir repo rc=0
+  for p in "$@"; do
+    dir=$(cd "$p" 2>/dev/null && pwd -P) || { echo "rex-wt: no such worktree: $p" >&2; rc=1; continue; }
+    repo=$(ours | D="$dir" awk -F'\t' '$2 == ENVIRON["D"] { print $1 }')
+    [ -n "$repo" ] || { echo "rex-wt: not a Rex worktree: $dir" >&2; rc=1; continue; }
+    inspect "$repo" "$dir"
+    case "$STATE" in
+      changes) echo "rex-wt: kept $dir: it has uncommitted or untracked files" >&2; rc=1;;
+      open) echo "rex-wt: kept $dir: a running program is using it" >&2; rc=1;;
+      detached|unreadable) echo "rex-wt: kept $dir: $STATE, remove it with git" >&2; rc=1;;
+      *) remove "$repo" "$dir" || rc=1;;
+    esac
+  done
+  return $rc
+}
+
+# Branches that rex-wt created, that no worktree has checked out, and that are merged.
+clean_branches() { # repo dry
+  local b
+  git -C "$1" config --local --name-only --get-regexp '^branch\..*\.rexbase$' | sed 's/^branch\.//; s/\.rexbase$//' \
+  | while IFS= read -r b; do
+    [ -z "$(git -C "$1" for-each-ref --format='%(worktreepath)' "refs/heads/$b")" ] || continue
+    merged "$1" "$b" </dev/null || continue
+    if [ -n "$2" ]; then echo "would delete merged branch $b in $1"
+    else git -C "$1" branch -q -D "$b" >&2 && echo "deleted merged branch $b in $1"; fi
+  done
+}
+
+cmd_clean() {
+  local dry="" repo dir repos all
+  case "${1:-}" in --dry-run) dry=1;; "") ;; *) die "unknown option $1";; esac
+  repos=$(ours)
+  all=$( { printf '%s\n' "$repos" | cut -f1; cat "$REPOS" 2>/dev/null; } | sort -u | while IFS= read -r repo; do
+    [ -n "$repo" ] && git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 && printf '%s\n' "$repo"; done)
+  [ -n "$all" ] || { echo "nothing to clean"; return; }
+  printf '%s\n' "$all" | while IFS= read -r repo; do
+    GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o BatchMode=yes -o ConnectTimeout=15" \
+      git -C "$repo" fetch -q origin 2>/dev/null </dev/null
+  done
+  [ -z "$repos" ] || printf '%s\n' "$repos" | while IFS=$'\t' read -r repo dir; do
+    inspect "$repo" "$dir" </dev/null
+    case "$STATE" in
+      merged|idle) if [ -n "$dry" ]; then echo "would remove $dir ($STATE)"; else remove "$repo" "$dir" </dev/null; fi;;
+      *) echo "kept $dir ($STATE)";;
+    esac
+  done
+  printf '%s\n' "$all" | while IFS= read -r repo; do clean_branches "$repo" "$dry"; done
+}
+
+# What the daily job runs: "clean", with a note of anything it removed.
+cmd_daily() {
+  mkdir -p "$STATE_DIR"
+  date '+%Y-%m-%d %H:%M' > "$STATE_DIR/last-run"
+  cmd_clean 2>&1 | grep -v -e '^kept ' -e '^nothing to clean' | while IFS= read -r l; do
+    printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M')" "$l"; done >> "$LOG"
+  tail -n 500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+}
+
+cmd_idle_days() {
+  case "${1:-}" in
+    "") echo "$IDLE_DAYS";;
+    *[!0-9]*|0*) die "give a whole number of days, 1 or more";;
+    *) mkdir -p "$STATE_DIR"; echo "$1" > "$STATE_DIR/idle-days"; echo "Worktrees are removed after $1 idle day(s).";;
+  esac
+}
+
+cmd_schedule() {
+  local me dom; dom="gui/$(id -u)"
+  case "${1:-}" in
+    on)
+      me="$(cd "$(dirname "$(readlink "$0" || echo "$0")")" && pwd -P)/rex-wt"
+      mkdir -p "$(dirname "$PLIST")"
+      rm -f "$PLIST"
+      /usr/libexec/PlistBuddy -c "Add :Label string $LABEL" -c "Add :ProgramArguments array" \
+        -c "Add :ProgramArguments:0 string /bin/bash" -c "Add :ProgramArguments:1 string $me" \
+        -c "Add :ProgramArguments:2 string daily" -c "Add :StartCalendarInterval:Hour integer 12" \
+        -c "Add :StartCalendarInterval:Minute integer 0" -c "Add :ProcessType string Background" "$PLIST" >/dev/null || exit 1
+      launchctl bootout "$dom/$LABEL" 2>/dev/null
+      launchctl bootstrap "$dom" "$PLIST" || die "could not start the daily cleanup"
+      echo "Daily cleanup is on. It runs at noon, or when the Mac next wakes.";;
+    off)
+      launchctl bootout "$dom/$LABEL" 2>/dev/null; rm -f "$PLIST"
+      echo "Daily cleanup is off.";;
+    "")
+      if launchctl print "$dom/$LABEL" >/dev/null 2>&1; then echo "Daily cleanup is on. Last run: $(cat "$STATE_DIR/last-run" 2>/dev/null || echo never)"
+      else echo "Daily cleanup is off."; fi
+      [ ! -s "$LOG" ] || tail -n 10 "$LOG";;
+    *) die "use: rex-wt schedule on, off, or nothing";;
+  esac
+}
+
+c="${1:-}"; [ $# -gt 0 ] && shift
+case "$c" in
+  new) cmd_new "$@";; list|ls) cmd_list "$@";; rm) cmd_rm "$@";; setup) cmd_setup "$@";; run-setup) cmd_run_setup;; clean) cmd_clean "$@";; schedule) cmd_schedule "$@";; daily) cmd_daily;; idle-days) cmd_idle_days "$@";;
+  -h|--help|help|"") usage;; *) usage >&2; exit 2;;
+esac
