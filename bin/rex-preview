@@ -281,7 +281,7 @@ async function view(o) {
 
   // Terminal geometry. The last row is the status line. The page zooms with the
   // pane's font size (Cmd +/-), and with Ctrl+scroll on top of that.
-  let g, pixelMouse = false, wheelZoom = 1, baseHeight = 0;
+  let g, pixelMouse = false, wheelZoom = 1, baseHeight = 0, settledAt = 0, shown = false;
   const cell = {};
   function measure() {
     const cols = process.stdout.columns, rows = Math.max(1, process.stdout.rows - 1);
@@ -297,6 +297,7 @@ async function view(o) {
       if (r.error || r.status !== 0) break;
       const z = JSON.parse(r.stdout);
       if (z.desired && z.desired.length && z.cell_height_px) {
+        shown = true;
         cell.w = z.cell_width_px; cell.h = z.cell_height_px;
         if (z.columns === process.stdout.columns && z.rows === process.stdout.rows) break;
       }
@@ -304,12 +305,18 @@ async function view(o) {
     }
     if (!cell.h) { out('\x1b[16t'); await new Promise((r) => setTimeout(r, 300)); }
     baseHeight = cell.h || 0;
+    settledAt = Date.now() + 3000;
   }
   let sizeTimer;
   function sizeChanged() { clearTimeout(sizeTimer); sizeTimer = setTimeout(resize, 60); }
   function setCell(h, w) {
     if (!(h > 0 && w > 0) || !baseHeight || (h === cell.h && w === cell.w)) { if (!baseHeight) { cell.h = h; cell.w = w; } return; }
-    cell.h = h; cell.w = w; sizeChanged();
+    cell.h = h; cell.w = w;
+    // The first change in a pane that opened in a background tab, and any in the first
+    // seconds, is the pane getting its real size. Later ones are the user zooming.
+    if (!shown) { shown = true; settledAt = Date.now() + 3000; }
+    if (Date.now() < settledAt) baseHeight = h;
+    sizeChanged();
   }
 
   let note = 'loading…', title = '', error = '', n = 0;
